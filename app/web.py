@@ -15,8 +15,8 @@ or an ``X-Requested-With`` header, and otherwise redirects back with a flash.
 
 from __future__ import annotations
 
+import io
 import os
-from pathlib import Path
 
 from flask import (
     Flask, Response, abort, flash, jsonify, redirect, render_template,
@@ -25,7 +25,8 @@ from flask import (
 
 from . import merkle
 from .store import (
-    BAD_STATUSES, PROOF_INVALID, RecoveryError, RecoveryStore, VerifiedError,
+    BAD_STATUSES, PROOF_INVALID, RecoveryError, RecoveryStore, StorageError,
+    VerifiedError,
 )
 
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
@@ -106,6 +107,8 @@ def create_app(data_dir: str | os.PathLike | None = None) -> Flask:
             report = store.upload_chunk(leaf_idx, data)
         except VerifiedError as exc:
             return fail(exc, status=409)
+        except StorageError as exc:
+            return fail(exc, status=500)
         except (RecoveryError, KeyError, TypeError, ValueError) as exc:
             return fail(exc if isinstance(exc, RecoveryError)
                         else RecoveryError(f"bad input: {exc}"))
@@ -130,6 +133,8 @@ def create_app(data_dir: str | os.PathLike | None = None) -> Flask:
             report = store.upload_proof(level, index, digest, path)
         except VerifiedError as exc:  # proofs don't overwrite verified bodies
             return fail(exc, status=409)
+        except StorageError as exc:
+            return fail(exc, status=500)
         except (RecoveryError, KeyError, TypeError, ValueError) as exc:
             return fail(exc if isinstance(exc, RecoveryError)
                         else RecoveryError(f"bad input: {exc}"))
@@ -152,8 +157,10 @@ def create_app(data_dir: str | os.PathLike | None = None) -> Flask:
             data = store.open_verified_body(leaf_idx)
         except RecoveryError as exc:
             return fail(exc, status=403)
+        # Serve exactly the bytes of the committed body file that
+        # open_verified_body just validated and read.
         return send_file(
-            Path(store.body_path(leaf_idx)),
+            io.BytesIO(data),
             mimetype="application/octet-stream",
             as_attachment=True,
             download_name=f"chunk_{leaf_idx:08d}.bin",

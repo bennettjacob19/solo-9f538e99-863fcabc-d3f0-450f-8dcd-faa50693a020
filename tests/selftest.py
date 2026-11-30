@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import io
 import json
+import multiprocessing
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -20,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import merkle  # noqa: E402
 from app.store import (  # noqa: E402
     BODY_MISMATCH, PENDING, PROOF_INVALID, VERIFIED, RecoveryError,
-    RecoveryStore, VerifiedError,
+    RecoveryStore, StorageError, VerifiedError,
 )
 from app.web import create_app  # noqa: E402
 
@@ -282,7 +284,9 @@ def test_persistence_across_restart() -> None:
           {r["index"]: r["status"] for r in st2.subtree_rows()
            if r["level"] == 2} == {1: PENDING})
     check("bodies (unverified too) survive restart",
-          st2.body_path(0).is_file() and st2.body_path(6).exists() is False)
+          st2.committed_body_path(0) is not None
+          and st2.committed_body_path(0).is_file()
+          and st2.committed_body_path(6) is None)
 
     # resume: supply missing chunk 6, subtree verifies without re-reading 4/5/7
     before_reread = st2.counters["body_rereads_total"]
@@ -295,7 +299,311 @@ def test_persistence_across_restart() -> None:
     st2.close()
 
 
-# ------------------------------------------------------------------- Flask e2e
+# ------------------------------------------------------- crash consistency
+def test_disk_write_failure() -> None:
+    print("[disk-write failure: staging errors leave committed state intact]")
+    st = fresh_store()
+    n = 4
+    chunks = make_chunks(n)
+    leaves = [merkle.leaf_digest(c) for c in chunks]
+    levels = merkle.build_levels(leaves)
+    st.initialize(n, levels[-1][0].hex())
+
+    def broken_stage(name, data):
+        raise OSError("ENOSPC: no space left on device")
+
+    # A) first upload fails while staging -> still missing, nothing counted
+    st._stage_body = broken_stage  # type: ignore[assignment]
+    try:
+        st.upload_chunk(0, chunks[0])
+        check("staging failure raises", False)
+    except StorageError:
+        check("staging failure raises", True)
+    del st._stage_body  # type: ignore[attr-defined]
+    states = {s["index"]: s["status"] for s in st.leaf_states()}
+    check("failed first upload still missing", states[0] == "missing")
+    check("no committed body pairing", st.committed_body_path(0) is None)
+    check("no stray body files", list(st.bodies_dir.iterdir()) == [])
+    check("counters untouched by failed upload",
+          st.counters["chunk_uploads"] == 0
+          and st.counters["digest_reads_total"] == 0)
+
+    # B) good upload commits, then a failing re-upload keeps the old body
+    st.upload_chunk(0, chunks[0])
+    v2 = b"version-2-should-never-stick".ljust(64, b"!")
+    st._stage_body = broken_stage  # type: ignore[assignment]
+    try:
+        st.upload_chunk(0, v2)
+        check("re-upload staging failure raises", False)
+    except StorageError:
+        check("re-upload staging failure raises", True)
+    del st._stage_body  # type: ignore[attr-defined]
+    check("re-upload failure keeps last committed body",
+          st.committed_body_path(0).read_bytes() == chunks[0])
+    check("upload counter not advanced by failure",
+          st.counters["chunk_uploads"] == 1)
+
+    # C) end-to-end: the retained body is the one that verifies + downloads
+    for i in range(1, n):
+        st.upload_chunk(i, chunks[i])
+    rep = st.upload_proof(2, 0, levels[-1][0], [])
+    check("root proof verifies after failed re-upload",
+          rep["status"] == VERIFIED)
+    check("download returns the committed body",
+          st.open_verified_body(0) == chunks[0])
+
+
+def test_commit_failure_rolls_back() -> None:
+    print("[commit failure: rolled back, never adopted by later commits]")
+    st = fresh_store()
+    n = 4
+    chunks = make_chunks(n)
+    leaves = [merkle.leaf_digest(c) for c in chunks]
+    levels = merkle.build_levels(leaves)
+    st.initialize(n, levels[-1][0].hex())
+    for i in range(3):
+        st.upload_chunk(i, chunks[i])
+    uploads_before = st.counters["chunk_uploads"]
+    reads_before = st.counters["digest_reads_total"]
+
+    def fail_commit():
+        raise sqlite3.OperationalError("simulated commit failure")
+
+    st._commit_tx = fail_commit  # type: ignore[assignment]
+    try:
+        st.upload_chunk(3, chunks[3])
+        check("commit failure surfaces as StorageError", False)
+    except StorageError:
+        check("commit failure surfaces as StorageError", True)
+    del st._commit_tx  # type: ignore[attr-defined]
+
+    states = {s["index"]: s["status"] for s in st.leaf_states()}
+    check("chunk of failed commit stays missing", states[3] == "missing")
+    check("no body pairing from failed commit",
+          st.committed_body_path(3) is None)
+    check("staged body discarded after rollback",
+          all(not p.name.startswith("00000003")
+              for p in st.bodies_dir.iterdir()))
+    check("counters reflect committed results only",
+          st.counters["chunk_uploads"] == uploads_before
+          and st.counters["digest_reads_total"] == reads_before)
+
+    # The service kept running: the next proof upload must commit its own
+    # work only -- the failed chunk upload must not come along for the ride.
+    rep = st.upload_proof(1, 1, levels[1][1], proof_for(levels, 1, 1))
+    check("proof after failed commit stays pending (bug would verify)",
+          rep["status"] == PENDING)
+    check("proof itself committed fine", st.counters["proof_uploads"] == 1)
+    check("failed upload still invisible",
+          st.leaf_states()[3]["status"] == "missing"
+          and not st.leaf_is_verified(3))
+
+    # Restart: the failed upload must not materialize from the DB either.
+    data_dir = st.data_dir
+    st.close()
+    st2 = RecoveryStore(data_dir)
+    check("failed upload absent after restart",
+          st2.leaf_states()[3]["status"] == "missing"
+          and st2.counters["chunk_uploads"] == uploads_before)
+    rep = st2.upload_chunk(3, chunks[3])
+    check("re-upload after failure verifies subtree", rep["verified_now"])
+    st2.close()
+
+
+def _child_upload_then_exit(data_dir: str, idx: int, body: bytes,
+                            mode: str) -> None:
+    """Child process: upload one chunk and die at the commit boundary."""
+    st = RecoveryStore(data_dir)
+    if mode == "before":
+        st._commit_tx = lambda: os._exit(31)  # type: ignore[assignment]
+    else:
+        orig_commit = st._commit_tx
+
+        def commit_then_exit():
+            orig_commit()
+            os._exit(32)
+
+        st._commit_tx = commit_then_exit  # type: ignore[assignment]
+    try:
+        st.upload_chunk(idx, body)
+    finally:
+        os._exit(0)
+
+
+def _run_child(ctx, data_dir, idx, body, mode) -> int:
+    p = ctx.Process(
+        target=_child_upload_then_exit, args=(data_dir, idx, body, mode)
+    )
+    p.start()
+    p.join(60)
+    return p.exitcode
+
+
+def test_process_exit_around_commit() -> None:
+    print("[process exit before/after commit]")
+    ctx = multiprocessing.get_context("fork")
+    n = 4
+    chunks = make_chunks(n)
+    leaves = [merkle.leaf_digest(c) for c in chunks]
+    levels = merkle.build_levels(leaves)
+    data_dir = tempfile.mkdtemp(prefix="recovery-exit-")
+    st = RecoveryStore(data_dir)
+    st.initialize(n, levels[-1][0].hex())
+    st.close()
+
+    # exit BEFORE commit, first upload -> still missing, orphan reclaimed
+    code = _run_child(ctx, data_dir, 0, chunks[0], "before")
+    check("child died at commit point", code == 31)
+    st = RecoveryStore(data_dir)
+    check("uncommitted first upload is missing",
+          st.leaf_states()[0]["status"] == "missing")
+    check("staged orphan reclaimed at restart",
+          list(st.bodies_dir.iterdir()) == [])
+    check("counters not advanced", st.counters["chunk_uploads"] == 0)
+    st.close()
+
+    # exit AFTER commit (receipt lost) -> new body retained
+    code = _run_child(ctx, data_dir, 0, chunks[0], "after")
+    check("child died after commit", code == 32)
+    st = RecoveryStore(data_dir)
+    check("committed upload survives restart",
+          st.leaf_states()[0]["status"] == "stored")
+    check("committed body retained",
+          st.committed_body_path(0).read_bytes() == chunks[0])
+    check("committed counter retained", st.counters["chunk_uploads"] == 1)
+    st.close()
+
+    # overwrite + exit BEFORE commit -> previously committed body kept
+    v2 = b"overwrite-v2".ljust(64, b"~")
+    code = _run_child(ctx, data_dir, 0, v2, "before")
+    check("child died before overwrite commit", code == 31)
+    st = RecoveryStore(data_dir)
+    check("aborted overwrite keeps previous committed body",
+          st.committed_body_path(0).read_bytes() == chunks[0])
+    check("staged v2 reclaimed, exactly one body file",
+          len(list(st.bodies_dir.iterdir())) == 1)
+    check("digest still pairs the old body",
+          st._get_digest(0, 0, count=False) == merkle.leaf_digest(chunks[0]))
+    st.close()
+
+    # overwrite + exit AFTER commit -> new version kept, digest pairs it
+    code = _run_child(ctx, data_dir, 0, v2, "after")
+    check("child died after overwrite commit", code == 32)
+    st = RecoveryStore(data_dir)
+    check("committed overwrite keeps new body",
+          st.committed_body_path(0).read_bytes() == v2)
+    check("old generation reclaimed, exactly one body file",
+          len(list(st.bodies_dir.iterdir())) == 1)
+    check("digest pairs the new body",
+          st._get_digest(0, 0, count=False) == merkle.leaf_digest(v2))
+    # repair back to the sealed content and verify end-to-end
+    st.upload_chunk(0, chunks[0])
+    for i in range(1, n):
+        st.upload_chunk(i, chunks[i])
+    rep = st.upload_proof(2, 0, levels[-1][0], [])
+    check("volume verifies after crash cycles", rep["status"] == VERIFIED)
+    check("download exact after crash cycles",
+          st.open_verified_body(0) == chunks[0])
+    st.close()
+
+
+def test_legacy_volume_migration() -> None:
+    print("[legacy volume migration]")
+    data_dir = Path(tempfile.mkdtemp(prefix="recovery-legacy-"))
+    bodies = data_dir / "bodies"
+    bodies.mkdir(parents=True)
+    n = 4
+    chunks = make_chunks(n)
+    leaves = [merkle.leaf_digest(c) for c in chunks]
+    levels = merkle.build_levels(leaves)
+
+    # Hand-build a pre-upgrade volume: fixed-name bodies, digests, no
+    # bodies table. Chunk 2's file is a crash leftover (no committed
+    # digest); chunk 3 left a stale staging tmp file.
+    (bodies / "00000000.bin").write_bytes(chunks[0])
+    (bodies / "00000001.bin").write_bytes(chunks[1])
+    (bodies / "00000002.bin").write_bytes(b"orphan-never-committed")
+    (bodies / "00000003.bin.tmp").write_bytes(b"partial-stage")
+    conn = sqlite3.connect(data_dir / "recovery.db")
+    conn.executescript("""
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE digests (level INTEGER NOT NULL, idx INTEGER NOT NULL,
+            digest BLOB NOT NULL, PRIMARY KEY (level, idx));
+        CREATE TABLE anchors (level INTEGER NOT NULL, idx INTEGER NOT NULL,
+            status TEXT NOT NULL, digest BLOB NOT NULL,
+            path_json TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL,
+            PRIMARY KEY (level, idx));
+        CREATE TABLE counters (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+    """)
+    conn.executemany("INSERT INTO meta VALUES(?, ?)", [
+        ("leaf_count", str(n)), ("root", levels[-1][0].hex()),
+        ("created_at", "1.0"),
+    ])
+    conn.execute("INSERT INTO digests VALUES(0, 0, ?)", (leaves[0],))
+    conn.execute("INSERT INTO digests VALUES(0, 1, ?)", (leaves[1],))
+    conn.execute("INSERT INTO digests VALUES(1, 0, ?)", (levels[1][0],))
+    conn.execute("INSERT INTO counters VALUES('chunk_uploads', 2)")
+    conn.commit()
+    conn.close()
+
+    st = RecoveryStore(data_dir)
+    states = {s["index"]: s["status"] for s in st.leaf_states()}
+    check("legacy bodies adopted from committed digests",
+          states[0] == "stored" and states[1] == "stored")
+    check("uncommitted legacy file treated as missing",
+          states[2] == "missing")
+    check("orphan body reclaimed", not (bodies / "00000002.bin").exists())
+    check("stale staging file reclaimed",
+          not (bodies / "00000003.bin.tmp").exists())
+    check("legacy counters survive", st.counters["chunk_uploads"] == 2)
+    check("adopted pairing kept on disk",
+          st.committed_body_path(0).name == "00000000.bin")
+
+    # The adopted volume is fully usable: finish it and verify end-to-end.
+    st.upload_chunk(2, chunks[2])
+    st.upload_chunk(3, chunks[3])
+    rep = st.upload_proof(2, 0, levels[-1][0], [])
+    check("legacy volume verifies end-to-end", rep["status"] == VERIFIED)
+    check("legacy body downloads byte-exact",
+          st.open_verified_body(1) == chunks[1])
+    st.close()
+
+
+def test_committed_body_file_vanishes() -> None:
+    print("[committed body file lost -> rollback to missing at restart]")
+    st = fresh_store()
+    n = 4
+    chunks = make_chunks(n)
+    leaves = [merkle.leaf_digest(c) for c in chunks]
+    levels = merkle.build_levels(leaves)
+    st.initialize(n, levels[-1][0].hex())
+    for i in range(n):
+        st.upload_chunk(i, chunks[i])
+    st.upload_proof(1, 0, levels[1][0], proof_for(levels, 1, 0))
+    check("subtree verified before loss", st.leaf_is_verified(0))
+    victim = st.committed_body_path(1)
+    victim.unlink()  # external damage to a committed body
+    data_dir = st.data_dir
+    st.close()
+
+    st2 = RecoveryStore(data_dir)
+    states = {s["index"]: s["status"] for s in st2.leaf_states()}
+    check("lost committed body rolls back to missing",
+          states[1] == "missing")
+    check("sibling body unaffected", states[0] == "stored")
+    check("anchor downgraded off verified", not st2.leaf_is_verified(0))
+    check("anchor now pending",
+          {r["index"]: r["status"] for r in st2.subtree_rows()
+           if r["level"] == 1}[0] == PENDING)
+    check("unrelated subtree digest intact",
+          st2._get_digest(1, 1, count=False) == levels[1][1])
+    rep = st2.upload_chunk(1, chunks[1])
+    check("re-upload re-verifies subtree",
+          rep["verified_now"] and st2.leaf_is_verified(0))
+    st2.close()
+
+
+
 def test_flask_end_to_end() -> None:
     print("[flask end-to-end + restart]")
     data_dir = tempfile.mkdtemp(prefix="recovery-web-")
@@ -376,6 +684,52 @@ def test_flask_end_to_end() -> None:
     app2.extensions["recovery_store"].close()
 
 
+def test_flask_storage_error() -> None:
+    print("[flask: storage failure -> 500, committed state unchanged]")
+    data_dir = tempfile.mkdtemp(prefix="recovery-web-fail-")
+    app = create_app(data_dir)
+    client = app.test_client()
+    store = app.extensions["recovery_store"]
+    n = 4
+    chunks = make_chunks(n)
+    leaves = [merkle.leaf_digest(c) for c in chunks]
+    levels = merkle.build_levels(leaves)
+    r = client.post("/init", json={"leaf_count": n,
+                                   "root": levels[-1][0].hex()})
+    check("init ok", r.status_code == 200)
+
+    def fail_commit():
+        raise sqlite3.OperationalError("simulated commit failure")
+
+    store._commit_tx = fail_commit  # type: ignore[assignment]
+    r = client.post(
+        "/chunks",
+        data={"index": "0", "body": (io.BytesIO(chunks[0]), "c0.bin")},
+        content_type="multipart/form-data",
+        headers={"X-Requested-With": "fetch"},
+    )
+    check("commit failure -> HTTP 500", r.status_code == 500)
+    del store._commit_tx  # type: ignore[attr-defined]
+    snap = client.get("/snapshot").get_json()
+    check("snapshot shows committed state (still missing)",
+          snap["counts"]["missing"] == n
+          and snap["counters"]["chunk_uploads"] == 0)
+
+    # retry succeeds and the failed attempt never took effect
+    r = client.post(
+        "/chunks",
+        data={"index": "0", "body": (io.BytesIO(chunks[0]), "c0.bin")},
+        content_type="multipart/form-data",
+        headers={"X-Requested-With": "fetch"},
+    )
+    check("retry after failure succeeds", r.status_code == 200)
+    snap = client.get("/snapshot").get_json()
+    check("retry counted exactly once",
+          snap["counters"]["chunk_uploads"] == 1
+          and snap["counts"]["stored"] == 1)
+    app.extensions["recovery_store"].close()
+
+
 def main() -> int:
     t0 = time.time()
     test_merkle_math()
@@ -383,7 +737,13 @@ def main() -> int:
     test_mismatch_and_repair()
     test_read_budget_and_no_body_reread()
     test_persistence_across_restart()
+    test_disk_write_failure()
+    test_commit_failure_rolls_back()
+    test_process_exit_around_commit()
+    test_legacy_volume_migration()
+    test_committed_body_file_vanishes()
     test_flask_end_to_end()
+    test_flask_storage_error()
     print(f"\n{PASS} passed, {FAIL} failed, {time.time() - t0:.1f}s")
     return 1 if FAIL else 0
 
